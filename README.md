@@ -2,7 +2,7 @@
 
 [![Ryzen 5 3600](https://i.postimg.cc/CKf1Hpc0/ryzen.jpg)](https://postimg.cc/nspppg8S)
 
-This repository contains `apply_ryzen5_3600_profile.sh`, a Bash script that applies a manual SMU profile to an AMD Ryzen 5 3600 (Matisse / Zen 2) through the third-party [`ryzen_smu`](https://github.com/leogx9r/ryzen_smu) Linux kernel module.
+This repository contains `disable_prochot_mode.sh`, a Bash script that applies a manual SMU profile to an AMD Ryzen 5 3600 (Matisse / Zen 2) through the third-party [`ryzen_smu`](https://github.com/leogx9r/ryzen_smu) Linux kernel module.
 
 > **Critical thermal warning:** This profile intentionally sends the Matisse `SetPROCHOTStatus Disabled` command. PROCHOT is a thermal-throttling protection signal; disabling it removes that protection path. The default PPT ceiling is 1000 W (a permissive limit, not a target power draw), with TDC 114 A and EDC 168 A. This is not an AMD-validated preset. Use it only if you specifically intend this behavior, understand the risk, and can continuously monitor CPU and VRM temperatures. Verify cooling, motherboard VRM, PSU, measured voltage and stability before use.
 
@@ -123,34 +123,34 @@ If the upstream checkout provides a working `dkms.conf`, DKMS can be used to reb
 
 ## Install and run the profile script
 
-From the directory containing `apply_ryzen5_3600_profile.sh`:
+From the directory containing `disable_prochot_mode.sh`:
 
 ```bash
-chmod +x apply_ryzen5_3600_profile.sh
+chmod +x disable_prochot_mode.sh
 ```
 
 The default profile applies the configured values and sends the PROCHOT-disable command:
 
 ```bash
-sudo ./apply_ryzen5_3600_profile.sh
+sudo ./disable_prochot_mode.sh
 ```
 
 To skip the optional 10-second test:
 
 ```bash
-sudo ./apply_ryzen5_3600_profile.sh --no-test
+sudo ./disable_prochot_mode.sh --no-test
 ```
 
 To inspect the available options:
 
 ```bash
-./apply_ryzen5_3600_profile.sh --help
+./disable_prochot_mode.sh --help
 ```
 
 To print the VID reference table without applying settings:
 
 ```bash
-./apply_ryzen5_3600_profile.sh --list-vid
+./disable_prochot_mode.sh --list-vid
 ```
 
 ### Command-line options
@@ -170,7 +170,7 @@ To print the VID reference table without applying settings:
 Example with a different frequency and VID:
 
 ```bash
-sudo ./apply_ryzen5_3600_profile.sh --freq 3800 --vid 87
+sudo ./disable_prochot_mode.sh --freq 3800 --vid 87
 ```
 
 The script prints a warning before applying the profile because PROCHOT is disabled and the PPT ceiling is unusually permissive. The warning does not validate the motherboard, PSU or cooling system.
