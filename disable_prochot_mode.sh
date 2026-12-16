@@ -12,12 +12,12 @@
 #   CPU VID index = 103 (nominal VID formula: 1.55 - VID * 0.00625)
 #
 # SAFETY NOTES:
-#   * PROCHOT is intentionally LEFT ENABLED. This script does not disable
-#     the CPU's thermal-protection mechanism.
-#   * PPT=1000 W is an extremely permissive ceiling, not a sensible target
-#     power draw. The script requires --allow-high-ppt to apply values above
-#     250 W. TDC/EDC, firmware limits, motherboard VRM, PSU and cooling still
-#     constrain actual operation.
+#   * PROCHOT is intentionally DISABLED by the final SMU command, matching
+#     the original profile's behavior. This removes a thermal-throttling
+#     protection signal; use only when you understand and accept that risk.
+#   * PPT=1000 W is an extremely permissive ceiling, not a target power draw.
+#     TDC/EDC, firmware limits, motherboard VRM, PSU and cooling still affect
+#     actual operation, but this profile deliberately raises the SMU limits.
 #   * VID is a requested SMU voltage ID, not a guarantee of measured Vcore.
 #     Verify actual voltage, temperature, stability and power with suitable
 #     monitoring before relying on this profile.
@@ -44,7 +44,6 @@ PPT_W=1000
 TDC_A=114
 EDC_A=168
 SKIP_TEST=0
-ALLOW_HIGH_PPT=0
 FORCE_MODEL=0
 
 # Guardrails
@@ -53,7 +52,6 @@ MIN_VID=40
 MAX_VID=255
 MAX_PPT_W=1000
 MAX_CURRENT_A=500
-HIGH_PPT_CONFIRM_THRESHOLD=250
 
 # Recommended VID table, anchored to the supplied baseline.
 REC_FREQS=(3600 3700 3800 3900 4000 4100 4200)
@@ -102,15 +100,15 @@ Options:
   --ppt W          PPT limit in watts (default: ${PPT_W})
   --tdc A          TDC limit in amps (default: ${TDC_A})
   --edc A          EDC limit in amps (default: ${EDC_A})
-  --allow-high-ppt  Required when PPT exceeds ${HIGH_PPT_CONFIRM_THRESHOLD} W
   --no-test         Skip the optional 10-second stress-ng test
   --force-model     Allow execution if CPU model string is not Ryzen 5 3600
   --list-vid        Print the recommended VID table and exit
   -h, --help        Show this help
 
-Safety:
-  PROCHOT remains enabled. PPT values above ${HIGH_PPT_CONFIRM_THRESHOLD} W
-  require the explicit --allow-high-ppt option.
+Behavior and risks:
+  The profile sends SetPROCHOTStatus Disabled (command 0x5A, arg 0x01000000).
+  This disables the PROCHOT thermal-throttling signal. PPT defaults to 1000 W.
+  Use only on the intended Ryzen 5 3600 setup with active temperature monitoring.
 HELP
 }
 
@@ -195,8 +193,6 @@ while (($#)); do
             EDC_A="$2"; shift 2 ;;
         --edc=*)
             EDC_A="${1#*=}"; shift ;;
-        --allow-high-ppt)
-            ALLOW_HIGH_PPT=1; shift ;;
         --no-test)
             SKIP_TEST=1; shift ;;
         --force-model)
@@ -218,10 +214,6 @@ validate_uint_range "--vid" "$VID" "$MIN_VID" "$MAX_VID"
 validate_uint_range "--ppt" "$PPT_W" 1 "$MAX_PPT_W"
 validate_uint_range "--tdc" "$TDC_A" 1 "$MAX_CURRENT_A"
 validate_uint_range "--edc" "$EDC_A" 1 "$MAX_CURRENT_A"
-
-if (( PPT_W > HIGH_PPT_CONFIRM_THRESHOLD && ALLOW_HIGH_PPT == 0 )); then
-    die "PPT=${PPT_W} W is an unusually high ceiling. Re-run with --allow-high-ppt only after verifying motherboard VRM, PSU and cooling."
-fi
 
 VOLTAGE="$(vid_to_voltage "$VID")"
 
@@ -263,7 +255,7 @@ printf ' TDC:       %s A\n' "$TDC_A"
 printf ' EDC:       %s A\n' "$EDC_A"
 printf ' Frequency: %s MHz all-core\n' "$FREQ"
 printf ' VID:       %s (nominal formula: %s V)\n' "$VID" "$VOLTAGE"
-printf '%s\n' " PROCHOT:   ENABLED (thermal protection retained)"
+printf '%s\n' " PROCHOT:   WILL BE DISABLED by this profile"
 printf '%s\n\n' "==============================================="
 
 log "Current CPU state"
@@ -290,8 +282,8 @@ log "Setting requested CPU VID and all-core frequency"
 send_smu_cmd "$VID" 61 "SetOverclockCPUVID (VID ${VID}, nominal ${VOLTAGE}V)"
 send_smu_cmd "$FREQ" 5c "SetOverclockFreqAllCores ${FREQ}MHz"
 
-# PROCHOT is intentionally NOT disabled. The ryzen_smu command 0x5A with
-# argument 0x01000000 disables PROCHOT on Matisse; it is deliberately omitted.
+log "Disabling PROCHOT thermal-throttling signal (requested profile behavior)"
+send_smu_cmd 16777216 5a "SetPROCHOTStatus Disabled"
 
 log "Reading CPU state after applying profile"
 sleep 1
@@ -324,6 +316,6 @@ fi
 
 printf '\n%s\n' "==============================================="
 printf '%s\n' " Profile commands completed."
-printf '%s\n' " PROCHOT remains enabled. Settings are volatile;"
-printf '%s\n' " reapply after reboot only after checking stability."
+printf '%s\n' " PROCHOT disable command was sent. Settings are volatile;"
+printf '%s\n' " reapply after reboot only if you intend to retain this profile."
 printf '%s\n' "==============================================="
