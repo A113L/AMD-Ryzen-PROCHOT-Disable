@@ -8,9 +8,10 @@ Requires=systemd-modules-load.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/sbin/disable_prochot_mode.sh --no-test
+ExecStart=/usr/local/sbin/disable_prochot_mode.sh --freq 4000 --vid 71 --no-test
 StandardOutput=journal
 StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
+
