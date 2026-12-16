@@ -8,7 +8,7 @@ Requires=systemd-modules-load.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/sbin/disable_prochot_mode.sh --freq 4000 --vid 71 --no-test
+ExecStart=/usr/local/sbin/disable_prochot_mode.sh --freq 4000 --vid 71 --allow-high-ppt --no-test
 StandardOutput=journal
 StandardError=journal
 
