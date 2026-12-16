@@ -1,309 +1,329 @@
-#!/bin/bash
-# disable_prochot_mode.sh
+#!/usr/bin/env bash
+# apply_ryzen5_3600_profile.sh
 #
-# Replicates the "Creator Mode" profile from AMD Ryzen Master
-# for a Ryzen 5 3600 (Matisse) using the ryzen_smu kernel module.
+# Apply the user-supplied Ryzen 5 3600 (Matisse) SMU profile through
+# the ryzen_smu sysfs interface.
 #
-# ----------------------------------------------------------------------
-# REQUIREMENTS: ryzen_smu kernel module
-# ----------------------------------------------------------------------
-#   This script needs the ryzen_smu module loaded to expose the SMU
-#   command/argument interface under /sys/kernel/ryzen_smu_drv/.
-#
-#   Install it:
-#     sudo apt install -y git build-essential linux-headers-$(uname -r) dkms
-#     git clone https://github.com/leogx9r/ryzen_smu.git
-#     cd ryzen_smu
-#     make -j$(nproc)
-#     sudo make install
-#     sudo modprobe ryzen_smu
-#
-#   Verify it loaded:
-#     lsmod | grep ryzen_smu
-#     ls /sys/kernel/ryzen_smu_drv/
-#
-# ----------------------------------------------------------------------
-# MAKE ryzen_smu LOAD AUTOMATICALLY ON BOOT
-# ----------------------------------------------------------------------
-#   "make install" above places the module under /lib/modules/$(uname -r)/
-#   and runs depmod, but it will NOT auto-load at boot by itself, and a
-#   plain "make install" build won't survive a kernel upgrade. Pick one:
-#
-#   Option A — simplest (load at boot, current kernel only):
-#     echo ryzen_smu | sudo tee /etc/modules-load.d/ryzen_smu.conf
-#     sudo depmod -a
-#     (reboot to test, or `sudo modprobe ryzen_smu` to load it now)
-#
-#   Option B — DKMS (recommended, survives kernel updates):
-#     If the repo ships a dkms.conf, install it via DKMS instead of a
-#     plain make install so it auto-rebuilds for each new kernel:
-#       sudo cp -r ryzen_smu /usr/src/ryzen_smu-1.0
-#       sudo dkms add -m ryzen_smu -v 1.0
-#       sudo dkms build -m ryzen_smu -v 1.0
-#       sudo dkms install -m ryzen_smu -v 1.0
-#       echo ryzen_smu | sudo tee /etc/modules-load.d/ryzen_smu.conf
-#     (If the repo has no dkms.conf, stick with Option A and re-run
-#      "make install" after kernel upgrades.)
-#
-#   Note: this only loads the *module*. The OC/PROCHOT settings applied
-#   by THIS script are still volatile and must be re-run after every
-#   boot (e.g. via a systemd service or @reboot cron calling this script
-#   with sudo, once the module is confirmed loaded).
-#
-# ----------------------------------------------------------------------
-# AUTOSTART THIS SCRIPT'S PROFILE AT BOOT (systemd)
-# ----------------------------------------------------------------------
-#   Install this script + the included apply-creator-mode.service unit:
-#     sudo install -m 755 disable_prochot_mode.sh /usr/local/sbin/disable_prochot_mode.sh
-#     sudo install -m 644 disable_prochot_mode.service /etc/systemd/system/
-#     sudo systemctl daemon-reload
-#     sudo systemctl enable --now disable_prochot_mode.service
-#
-#   Check it:
-#     systemctl status disable_prochot_mode.service
-#     journalctl -u disable_prochot_mode.service -b
-#
-# Requirements:
-#   - ryzen_smu module loaded (lsmod | grep ryzen_smu)
-#   - Root privileges (sudo)
-#
-# The profile sets:
-#   PPT = 1000 W  (essentially unlimited)
+# Profile values from the supplied script:
+#   PPT = 1000 W
 #   TDC = 114 A
 #   EDC = 168 A
-#   All‑core frequency = 3600 MHz
-#   VID = 103  → 1.55 - 103*0.00625 = 0.90625 V
+#   All-core frequency = 3600 MHz
+#   CPU VID index = 103 (nominal VID formula: 1.55 - VID * 0.00625)
 #
-# WARNING: These limits are extremely high and are intended only to
-# remove power/current restrictions. Do NOT use this profile without
-# verifying that your cooling and VRM can handle the load.
+# SAFETY NOTES:
+#   * PROCHOT is intentionally LEFT ENABLED. This script does not disable
+#     the CPU's thermal-protection mechanism.
+#   * PPT=1000 W is an extremely permissive ceiling, not a sensible target
+#     power draw. The script requires --allow-high-ppt to apply values above
+#     250 W. TDC/EDC, firmware limits, motherboard VRM, PSU and cooling still
+#     constrain actual operation.
+#   * VID is a requested SMU voltage ID, not a guarantee of measured Vcore.
+#     Verify actual voltage, temperature, stability and power with suitable
+#     monitoring before relying on this profile.
+#   * Settings are volatile and normally need to be reapplied after reboot.
 #
+# REQUIREMENTS:
+#   - Ryzen 5 3600 / Matisse system (or explicitly override with --force-model)
+#   - ryzen_smu kernel module loaded
+#   - root privileges
+#   - xxd, fold, tac, tr, awk, grep
+#
+# ryzen_smu documentation:
+#   https://github.com/leogx9r/ryzen_smu
+#   https://github.com/leogx9r/ryzen_smu/blob/master/docs/rsmu_commands.md
 
-set -e
+set -Eeuo pipefail
 
 # ----------------------------------------------------------------------
-# Defaults
+# Defaults — values from the supplied profile
 # ----------------------------------------------------------------------
 FREQ=3600
 VID=103
+PPT_W=1000
+TDC_A=114
+EDC_A=168
 SKIP_TEST=0
+ALLOW_HIGH_PPT=0
+FORCE_MODEL=0
 
-# Safety caps
+# Guardrails
 MAX_FREQ=4200
-MIN_VID=40    # ≈ 1.30 V max (lower VID = higher voltage)
+MIN_VID=40
 MAX_VID=255
+MAX_PPT_W=1000
+MAX_CURRENT_A=500
+HIGH_PPT_CONFIRM_THRESHOLD=250
+
+# Recommended VID table, anchored to the supplied baseline.
+REC_FREQS=(3600 3700 3800 3900 4000 4100 4200)
+REC_VIDS=(103 95 87 79 71 63 55)
+
+DRV="/sys/kernel/ryzen_smu_drv"
 
 # ----------------------------------------------------------------------
-# Recommended VID table (anchored to this script's own validated
-# 3600 MHz / VID 103 baseline, stepped at -8 VID per +100 MHz)
+# Helpers
 # ----------------------------------------------------------------------
-REC_FREQS=(  3600  3700  3800  3900  4000  4100  4200 )
-REC_VIDS=(    103    95    87    79    71    63    55 )
+log() { printf '[INFO] %s\n' "$*"; }
+warn() { printf '[WARN] %s\n' "$*" >&2; }
+die() { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
 
-# ----------------------------------------------------------------------
-# Functions
-# ----------------------------------------------------------------------
+vid_to_voltage() {
+    awk -v vid="$1" 'BEGIN { printf "%.5f", 1.55 - vid * 0.00625 }'
+}
+
 show_vid_table() {
-    echo "Recommended VID table for typical Ryzen 5 3600 (Matisse):"
-    printf "  %-10s %-5s %-10s %s\n" "Freq(MHz)" "VID" "Voltage" "Note"
+    printf '%s\n' "Recommended VID table for Ryzen 5 3600 (Matisse):"
+    printf '  %-10s %-5s %-12s %s\n' "Freq(MHz)" "VID" "Nominal VID" "Note"
+    local i f v volt note
     for i in "${!REC_FREQS[@]}"; do
         f="${REC_FREQS[$i]}"
         v="${REC_VIDS[$i]}"
-        volt=$(awk "BEGIN {printf \"%.4f\", 1.55 - $v * 0.00625}")
+        volt="$(vid_to_voltage "$v")"
         note=""
-        [ "$v" -le "$MIN_VID" ] && note="(VID floor – may need >1.3V, blocked by default)"
-        printf "  %-10s %-5s %-10s %s\n" "$f" "$v" "${volt}V" "$note"
+        if (( v < MIN_VID )); then
+            note="(blocked by VID floor)"
+        fi
+        printf '  %-10s %-5s %-12s %s\n' "$f" "$v" "${volt} V" "$note"
     done
-    echo
-    echo "Anchored to this script's default (3600 MHz, VID 103 = 0.9062V), stepped"
-    echo "at -8 VID per +100 MHz. At this step size the table stays above the VID"
-    echo "floor (${MIN_VID} ≈ 1.30V max) through 4200 MHz; the floor still applies as a"
-    echo "hard safety cap if you go beyond that with --freq/--vid."
-    echo "For a degraded (\"bricked\") chip, start at even lower frequencies"
-    echo "or higher voltages (lower VID numbers)."
+    printf '\n%s\n' "Table is a reference, not a stability guarantee. VID is a requested SMU value;"
+    printf '%s\n' "measured Vcore may differ. The configured VID floor is ${MIN_VID}."
 }
 
 show_help() {
-    echo "Usage: $0 [--freq MHZ] [--vid VID] [--no-test] [--list-vid]"
-    echo
-    echo "Apply a manual OC profile on Ryzen 5 3600 via ryzen_smu."
-    echo
-    echo "Options:"
-    echo "  --freq MHZ   All-core frequency (default: 3600, max: $MAX_FREQ)"
-    echo "  --vid VID    Voltage ID (default: 103 → 0.90625 V, floor: $MIN_VID → ~1.30 V)"
-    echo "  --no-test    Skip the 10s stress-ng test"
-    echo "  --list-vid   Print a recommended VID table and exit"
-    echo "  --help       Show this help"
+    cat <<HELP
+Usage: sudo $0 [options]
+
+Apply the supplied Ryzen 5 3600 SMU profile through ryzen_smu.
+
+Options:
+  --freq MHZ       All-core frequency (default: ${FREQ}, maximum: ${MAX_FREQ})
+  --vid VID        CPU VID index (default: ${VID}, allowed: ${MIN_VID}-${MAX_VID})
+  --ppt W          PPT limit in watts (default: ${PPT_W})
+  --tdc A          TDC limit in amps (default: ${TDC_A})
+  --edc A          EDC limit in amps (default: ${EDC_A})
+  --allow-high-ppt  Required when PPT exceeds ${HIGH_PPT_CONFIRM_THRESHOLD} W
+  --no-test         Skip the optional 10-second stress-ng test
+  --force-model     Allow execution if CPU model string is not Ryzen 5 3600
+  --list-vid        Print the recommended VID table and exit
+  -h, --help        Show this help
+
+Safety:
+  PROCHOT remains enabled. PPT values above ${HIGH_PPT_CONFIRM_THRESHOLD} W
+  require the explicit --allow-high-ppt option.
+HELP
 }
 
-vid_to_voltage() {
-    awk "BEGIN {printf \"%.4f\", 1.55 - $1 * 0.00625}"
+require_command() {
+    command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+}
+
+is_uint() {
+    [[ "$1" =~ ^[0-9]+$ ]]
 }
 
 show_freqs() {
-    echo "CPU frequencies from /proc/cpuinfo:"
-    grep MHz /proc/cpuinfo | sort -u || true
-    echo
+    printf '%s\n' "CPU frequencies from /proc/cpuinfo:"
+    grep -m 12 'cpu MHz' /proc/cpuinfo 2>/dev/null || true
+    printf '\n'
 }
 
+# Write one 32-bit argument into the 24-byte (six-argument) SMU argument
+# buffer in little-endian byte order, issue the command, and verify status.
 send_smu_cmd() {
     local arg_dec="$1"
     local cmd_hex="$2"
     local label="$3"
-
-    printf '%0*x' 48 "$arg_dec" | fold -w2 | tac | tr -d '\n' | xxd -r -p > "$DRV/smu_args"
-    printf "\\x${cmd_hex}" > "$DRV/rsmu_cmd"
-
     local status
-    status=$(xxd -p "$DRV/rsmu_cmd" | tr -d '\n')
 
-    if [ "$status" == "01000000" ]; then
-        echo "[OK]    $label (arg=$arg_dec, cmd=0x$cmd_hex)"
-    else
-        echo "[FAIL]  $label (arg=$arg_dec, cmd=0x$cmd_hex) -> status=0x$status"
+    printf '%0*x' 48 "$arg_dec" \
+        | fold -w2 \
+        | tac \
+        | tr -d '\n' \
+        | xxd -r -p > "$DRV/smu_args" \
+        || die "Failed to write SMU arguments for: $label"
+
+    printf "\\x${cmd_hex}" > "$DRV/rsmu_cmd" \
+        || die "Failed to issue SMU command for: $label"
+
+    status="$(xxd -p "$DRV/rsmu_cmd" | tr -d '\n' | tr '[:upper:]' '[:lower:]')"
+
+    if [[ "$status" == "01000000" ]]; then
+        printf '[OK]   %-43s arg=%s cmd=0x%s\n' "$label" "$arg_dec" "$cmd_hex"
+        return 0
     fi
+
+    printf '[FAIL] %-43s arg=%s cmd=0x%s status=0x%s\n' \
+        "$label" "$arg_dec" "$cmd_hex" "${status:-unreadable}" >&2
+    return 1
+}
+
+validate_uint_range() {
+    local name="$1" value="$2" min="$3" max="$4"
+    is_uint "$value" || die "$name must be a non-negative integer (got: $value)"
+    (( value >= min && value <= max )) \
+        || die "$name must be between $min and $max (got: $value)"
 }
 
 # ----------------------------------------------------------------------
 # Argument parsing
 # ----------------------------------------------------------------------
-while [ $# -gt 0 ]; do
+while (($#)); do
     case "$1" in
-        --no-test)
-            SKIP_TEST=1
-            shift
-            ;;
         --freq)
-            FREQ="$2"
-            shift 2
-            ;;
+            (($# >= 2)) || die "--freq requires a value"
+            FREQ="$2"; shift 2 ;;
         --freq=*)
-            FREQ="${1#*=}"
-            shift
-            ;;
+            FREQ="${1#*=}"; shift ;;
         --vid)
-            VID="$2"
-            shift 2
-            ;;
+            (($# >= 2)) || die "--vid requires a value"
+            VID="$2"; shift 2 ;;
         --vid=*)
-            VID="${1#*=}"
-            shift
-            ;;
+            VID="${1#*=}"; shift ;;
+        --ppt)
+            (($# >= 2)) || die "--ppt requires a value"
+            PPT_W="$2"; shift 2 ;;
+        --ppt=*)
+            PPT_W="${1#*=}"; shift ;;
+        --tdc)
+            (($# >= 2)) || die "--tdc requires a value"
+            TDC_A="$2"; shift 2 ;;
+        --tdc=*)
+            TDC_A="${1#*=}"; shift ;;
+        --edc)
+            (($# >= 2)) || die "--edc requires a value"
+            EDC_A="$2"; shift 2 ;;
+        --edc=*)
+            EDC_A="${1#*=}"; shift ;;
+        --allow-high-ppt)
+            ALLOW_HIGH_PPT=1; shift ;;
+        --no-test)
+            SKIP_TEST=1; shift ;;
+        --force-model)
+            FORCE_MODEL=1; shift ;;
         --list-vid)
-            show_vid_table
-            exit 0
-            ;;
+            show_vid_table; exit 0 ;;
         -h|--help)
-            show_help
-            exit 0
-            ;;
+            show_help; exit 0 ;;
         *)
-            echo "Unknown argument: $1" >&2
-            echo "Usage: $0 [--freq MHZ] [--vid VID] [--no-test] [--list-vid]" >&2
-            exit 1
-            ;;
+            die "Unknown argument: $1 (use --help)" ;;
     esac
 done
 
 # ----------------------------------------------------------------------
-# Validation
+# Validate parameters before touching the SMU
 # ----------------------------------------------------------------------
-if ! [[ "$FREQ" =~ ^[0-9]+$ ]]; then
-    echo "Error: --freq must be a positive integer (got: $FREQ)" >&2
-    exit 1
-fi
-if [ "$FREQ" -gt "$MAX_FREQ" ]; then
-    echo "Error: --freq ${FREQ} exceeds maximum allowed (${MAX_FREQ} MHz)" >&2
-    exit 1
+validate_uint_range "--freq" "$FREQ" 1 "$MAX_FREQ"
+validate_uint_range "--vid" "$VID" "$MIN_VID" "$MAX_VID"
+validate_uint_range "--ppt" "$PPT_W" 1 "$MAX_PPT_W"
+validate_uint_range "--tdc" "$TDC_A" 1 "$MAX_CURRENT_A"
+validate_uint_range "--edc" "$EDC_A" 1 "$MAX_CURRENT_A"
+
+if (( PPT_W > HIGH_PPT_CONFIRM_THRESHOLD && ALLOW_HIGH_PPT == 0 )); then
+    die "PPT=${PPT_W} W is an unusually high ceiling. Re-run with --allow-high-ppt only after verifying motherboard VRM, PSU and cooling."
 fi
 
-if ! [[ "$VID" =~ ^[0-9]+$ ]]; then
-    echo "Error: --vid must be a non-negative integer (got: $VID)" >&2
-    exit 1
-fi
-if [ "$VID" -gt "$MAX_VID" ] || [ "$VID" -lt "$MIN_VID" ]; then
-    echo "Error: --vid must be between ${MIN_VID} and ${MAX_VID} (got: $VID)" >&2
-    exit 1
-fi
+VOLTAGE="$(vid_to_voltage "$VID")"
 
-VOLTAGE=$(vid_to_voltage "$VID")
-
-# Optional warning if using default VID with non-default frequency
-if [ "$FREQ" -ne 3600 ] && [ "$VID" -eq 103 ]; then
-    echo "NOTE: Default VID (103 = 0.906 V) was validated only at 3600 MHz." >&2
-    echo "Higher frequencies may be unstable. See --list-vid for guidance." >&2
-    echo
+if (( FREQ != 3600 && VID == 103 )); then
+    warn "VID 103 (${VOLTAGE} V nominal) is the supplied baseline only at 3600 MHz."
+    warn "A different frequency may require different voltage; verify stability carefully."
 fi
 
 # ----------------------------------------------------------------------
 # Pre-flight checks
 # ----------------------------------------------------------------------
-DRV="/sys/kernel/ryzen_smu_drv"
-if [ ! -d "$DRV" ]; then
-    echo "Error: $DRV not found. Is the ryzen_smu module loaded?"
-    exit 1
+if (( EUID != 0 )); then
+    die "Root privileges required. Run: sudo $0 [options]"
 fi
-if [ "$EUID" -ne 0 ]; then
-    echo "This script requires root. Run: sudo $0"
-    exit 1
+
+for cmd in xxd fold tac tr awk grep; do
+    require_command "$cmd"
+done
+
+[[ -d "$DRV" ]] || die "$DRV not found. Is the ryzen_smu module loaded?"
+[[ -w "$DRV/smu_args" ]] || die "$DRV/smu_args is not writable"
+[[ -w "$DRV/rsmu_cmd" ]] || die "$DRV/rsmu_cmd is not writable"
+[[ -r "$DRV/rsmu_cmd" ]] || die "$DRV/rsmu_cmd is not readable"
+
+MODEL="$(awk -F: '/model name/ {sub(/^[[:space:]]+/, "", $2); print $2; exit}' /proc/cpuinfo)"
+if [[ "$MODEL" != *"Ryzen 5 3600"* ]]; then
+    if (( FORCE_MODEL == 0 )); then
+        die "Detected CPU: ${MODEL:-unknown}. This profile is intended for Ryzen 5 3600. Use --force-model only if you have verified SMU compatibility."
+    fi
+    warn "Forcing profile on detected CPU: ${MODEL:-unknown}"
 fi
+
+printf '%s\n' "==============================================="
+printf '%s\n' " Ryzen 5 3600 SMU profile"
+printf '%s\n' "==============================================="
+printf ' CPU:       %s\n' "${MODEL:-unknown}"
+printf ' PPT:       %s W\n' "$PPT_W"
+printf ' TDC:       %s A\n' "$TDC_A"
+printf ' EDC:       %s A\n' "$EDC_A"
+printf ' Frequency: %s MHz all-core\n' "$FREQ"
+printf ' VID:       %s (nominal formula: %s V)\n' "$VID" "$VOLTAGE"
+printf '%s\n' " PROCHOT:   ENABLED (thermal protection retained)"
+printf '%s\n\n' "==============================================="
+
+log "Current CPU state"
+show_freqs
 
 # ----------------------------------------------------------------------
 # Apply profile
 # ----------------------------------------------------------------------
-echo "==========================================="
-echo " AMD Ryzen Creator Mode Profile Applier"
-echo " Target: ${FREQ}MHz, VID ${VID} (${VOLTAGE}V)"
-echo "==========================================="
-echo
-
-echo "--- Current state ---"
-show_freqs
-
-# Clean previous OC state
+log "Resetting previous manual-overclock state"
 send_smu_cmd 16777216 5b "DisableOverclocking (cleanup)"
 
-echo
-echo "--- Enabling manual overclocking ---"
+log "Enabling manual overclocking"
 send_smu_cmd 0 5a "EnableOverclocking"
 
-echo
-echo "--- Setting limits (PPT/TDC/EDC) ---"
-send_smu_cmd 1000000 53 "SetPPTLimit 1000W"
-send_smu_cmd 114000  54 "SetTDCLimit 114A"
-send_smu_cmd 168000  55 "SetEDCLimit 168A"
+log "Setting PPT/TDC/EDC limits (SMU arguments use mW/mA)"
+PPT_MW=$((PPT_W * 1000))
+TDC_MA=$((TDC_A * 1000))
+EDC_MA=$((EDC_A * 1000))
+send_smu_cmd "$PPT_MW" 53 "SetPPTLimit ${PPT_W}W"
+send_smu_cmd "$TDC_MA" 54 "SetTDCLimit ${TDC_A}A"
+send_smu_cmd "$EDC_MA" 55 "SetEDCLimit ${EDC_A}A"
 
-echo
-echo "--- Setting VID and all-core frequency ---"
-send_smu_cmd "$VID" 61 "SetOverclockCPUVID (${VOLTAGE}V)"
+log "Setting requested CPU VID and all-core frequency"
+send_smu_cmd "$VID" 61 "SetOverclockCPUVID (VID ${VID}, nominal ${VOLTAGE}V)"
 send_smu_cmd "$FREQ" 5c "SetOverclockFreqAllCores ${FREQ}MHz"
 
-echo
-echo "--- Disabling PROCHOT ---"
-send_smu_cmd 16777216 5a "SetPROCHOTStatus Disabled"
+# PROCHOT is intentionally NOT disabled. The ryzen_smu command 0x5A with
+# argument 0x01000000 disables PROCHOT on Matisse; it is deliberately omitted.
 
-echo
-echo "--- New state (idle) ---"
+log "Reading CPU state after applying profile"
 sleep 1
 show_freqs
 
 # ----------------------------------------------------------------------
-# Stress test (optional)
+# Optional short load test
 # ----------------------------------------------------------------------
-echo "--- Load test (10s stress-ng, if available) ---"
-if [ "$SKIP_TEST" -eq 1 ]; then
-    echo "Skipped (--no-test)."
-elif command -v stress-ng &> /dev/null; then
-    stress-ng --cpu 12 --timeout 10s &
+printf '%s\n' "--- Optional load test ---"
+if (( SKIP_TEST )); then
+    log "Skipped (--no-test)."
+elif command -v stress-ng >/dev/null 2>&1; then
+    log "Running stress-ng on 12 CPU workers for 10 seconds. Monitor temperatures."
+    set +e
+    stress-ng --cpu 12 --timeout 10s --metrics-brief &
+    stress_pid=$!
     sleep 4
     show_freqs
-    wait
+    wait "$stress_pid"
+    stress_rc=$?
+    set -e
+    if (( stress_rc != 0 )); then
+        warn "stress-ng exited with status $stress_rc. Treat the profile as unvalidated."
+    else
+        log "Short stress-ng test completed. This is not a full stability test."
+    fi
 else
-    echo "stress-ng not installed – skipping load test."
+    warn "stress-ng not installed; load test skipped."
 fi
 
-echo
-echo "==========================================="
-echo " Profile applied. Settings are volatile –"
-echo " reapply after every boot."
-echo "==========================================="
+printf '\n%s\n' "==============================================="
+printf '%s\n' " Profile commands completed."
+printf '%s\n' " PROCHOT remains enabled. Settings are volatile;"
+printf '%s\n' " reapply after reboot only after checking stability."
+printf '%s\n' "==============================================="
