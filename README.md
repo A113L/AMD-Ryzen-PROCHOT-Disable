@@ -1,231 +1,237 @@
-# AMD Ryzen 5 3600 6-Core Processor PROCHOT Disable
+# AMD Ryzen 5 3600 (Matisse) — SMU Profile with PROCHOT Disable
 
-[![ryzen.jpg](https://i.postimg.cc/CKf1Hpc0/ryzen.jpg)](https://postimg.cc/nspppg8S)
+[![Ryzen 5 3600](https://i.postimg.cc/CKf1Hpc0/ryzen.jpg)](https://postimg.cc/nspppg8S)
 
-# ⚠️ Warning: Risk of CPU Damage from Overheating
+This repository contains `apply_ryzen5_3600_profile.sh`, a Bash script that applies a manual SMU profile to an AMD Ryzen 5 3600 (Matisse / Zen 2) through the third-party [`ryzen_smu`](https://github.com/leogx9r/ryzen_smu) Linux kernel module.
 
-This page exists because of a real incident: after a thermal event
-triggered PROCHOT on this CPU, the clock speed never recovered on its
-own afterward — the CPU stayed stuck running at a few hundred MHz, even
-at full load, and combination of reboots, BIOS resets, or governor changes
-not brought it back to normal frequencies until the SMU state was forced
-back with this script. In other words, **disabling PROCHOT removes a
-core thermal safety feature of your CPU**, but PROCHOT itself can also
-leave the chip in a degraded, stuck-low-frequency state that's hard to
-recover from through normal means. Read this before you run
-`disable_prochot_mode.sh`.
+> **Critical thermal warning:** This profile intentionally sends the Matisse `SetPROCHOTStatus Disabled` command. PROCHOT is a thermal-throttling protection signal; disabling it removes that protection path. The default PPT ceiling is 1000 W (a permissive limit, not a target power draw), with TDC 114 A and EDC 168 A. This is not an AMD-validated preset. Use it only if you specifically intend this behavior, understand the risk, and can continuously monitor CPU and VRM temperatures. Verify cooling, motherboard VRM, PSU, measured voltage and stability before use.
 
-## What PROCHOT actually does
+## What the script does
 
-PROCHOT ("Processor Hot") is the AMD SMU's hardware thermal-throttling
-signal. When core temperature approaches the silicon's safe limit
-(`Tj,max`, typically around 95 °C on Matisse/Ryzen 5 3600), PROCHOT fires
-and the CPU automatically clocks down or pauses to bring temperatures back
-under control — even if the OS, BIOS, or any monitoring software has
-crashed, frozen, or isn't running at all.
+The script:
 
-This script disables that signal (`SetPROCHOTStatus Disabled`) so the
-chip can sustain higher all-core clocks without being throttled back. That
-is the entire point of "Creator Mode"-style profiles — but it also means
-**the one hardware-level safeguard standing between a cooling failure and
-permanent CPU damage is turned off.**
+1. Checks that it is running as root, that `ryzen_smu` is loaded, and that the expected sysfs files are available.
+2. Checks the CPU model string and, by default, only proceeds on a Ryzen 5 3600.
+3. Validates the requested frequency, VID, PPT, TDC and EDC values before sending commands to the SMU.
+4. Resets the previous manual-overclock state, enables manual overclocking, and applies the configured power/current limits, VID and all-core frequency.
+5. Sends `SetPROCHOTStatus Disabled` (`0x5A`, argument `0x01000000`) as requested by this profile.
+6. Optionally runs a short 10-second `stress-ng` sample if `stress-ng` is installed.
 
-## What can actually go wrong
+The profile settings are volatile and normally need to be reapplied after reboot.
 
-With PROCHOT disabled and the PPT/TDC/EDC limits raised (this profile sets
-PPT to 1000 W, i.e. effectively unlimited), nothing in hardware will stop
-the chip from drawing power and generating heat past its safe thermal
-limit if:
+## Default profile
 
-- your cooler isn't seated correctly, has dried-out thermal paste, or its
-  fan/pump fails
-- case airflow is inadequate for sustained full-load operation
-- you suspend/resume or hot-plug a cooler (e.g. AIO) while the profile is
-  still active
-- the system is left under sustained load (renders, exports, compiles,
-  stress tests) unattended
+| Parameter | Default | SMU argument / meaning |
+|---|---:|---|
+| PPT | 1000 W | `1000000` mW, sent to command `0x53` |
+| TDC | 114 A | `114000` mA, sent to command `0x54` |
+| EDC | 168 A | `168000` mA, sent to command `0x55` |
+| All-core frequency | 3600 MHz | Sent to command `0x5C` |
+| CPU VID index | 103 | Sent to command `0x61` |
+| Nominal VID-derived voltage | 0.90625 V | `1.55 - (103 × 0.00625)` |
+| PROCHOT | Disabled | Sends `SetPROCHOTStatus Disabled` (`0x5A`, argument `16777216` / `0x01000000`) |
 
-Sustained operation above the silicon's safe temperature can cause:
+The VID formula is the encoding documented by `ryzen_smu`; it is **not a guarantee of the actual measured Vcore**. Actual voltage and behavior depend on the CPU, motherboard, firmware and SMU. Check the voltage under load with suitable monitoring software.
 
-- **Thermal throttling failure leading to a hard shutdown** (best case —
-  the motherboard's own independent thermal protection, where present,
-  kicks in instead)
-- **Electromigration and accelerated silicon degradation**, shortening
-  the CPU's usable lifespan even if it doesn't fail outright
-- **Permanent damage to the CPU die, IHS solder, or socket/VRM
-  components** in sustained worst-case scenarios — colloquially, a
-  "bricked" or degraded CPU that no longer boots reliably or develops
-  instability under load
-- **Collateral damage to the motherboard VRM**, since this profile also
-  raises TDC/EDC current limits well above stock
+The 3600 MHz all-core setting is a fixed manual frequency request. It can replace normal per-core boost behavior; it is not equivalent to leaving the CPU on its stock automatic boost curve.
 
-AMD's own warranty terms generally exclude damage caused by operating
-outside rated specifications, including disabled protection features like
-PROCHOT — so this is also a **warranty risk**, not just a hardware risk.
+### Recommended VID reference table
 
-## This is not theoretical
+The script includes this reference table, derived from the supplied 3600 MHz / VID 103 baseline in 8-VID steps per 100 MHz:
 
-This class of failure is precisely why PROCHOT exists in the first place,
-and disabling it is explicitly called out as a high-risk action in AMD
-Ryzen Master's own UI when toggling similar settings. Running with it
-disabled is safe *only* for as long as your cooling solution keeps up —
-there is no longer a hardware fallback if it doesn't.
+| Frequency | VID | Nominal VID-derived voltage |
+|---:|---:|---:|
+| 3600 MHz | 103 | 0.90625 V |
+| 3700 MHz | 95 | 0.95625 V |
+| 3800 MHz | 87 | 1.00625 V |
+| 3900 MHz | 79 | 1.05625 V |
+| 4000 MHz | 71 | 1.10625 V |
+| 4100 MHz | 63 | 1.15625 V |
+| 4200 MHz | 55 | 1.20625 V |
 
-## The ryzen_smu kernel module
+These are reference values, **not validated stability recommendations**. The script's VID floor is 40, and its maximum allowed all-core frequency is 4200 MHz. A lower VID index requests a higher nominal voltage according to the formula. Do not assume that a value stable on one Ryzen 5 3600 will be stable on another.
 
-[`ryzen_smu`](https://github.com/leogx9r/ryzen_smu) is a third-party
-Linux kernel module that exposes a raw interface to the SMU (System
-Management Unit) — the embedded controller on the CPU package that
-actually governs power limits, voltages, clocks, and PROCHOT. Once
-loaded, it creates `/sys/kernel/ryzen_smu_drv/`, with two files this
-script writes to directly:
+## PROCHOT and thermal protection
 
-- `smu_args` — a 24-byte argument buffer, written little-endian, that
-  holds the parameter for whatever command is about to be sent
-- `rsmu_cmd` — writing a single command-ID byte here tells the SMU to
-  execute that command using whatever is currently in `smu_args`; the
-  response status is read back from the same file
+PROCHOT (“Processor Hot”) is a thermal-protection signal used to request thermal throttling. **This script intentionally disables PROCHOT** as part of the requested profile. It sends the Matisse `SetPROCHOTStatus` command (`0x5A`) with the documented `Disabled` argument (`0x01000000`, decimal `16777216`).
 
-There is no abstraction layer here: this module talks straight to the
-SMU's mailbox protocol, which is exactly why it can do things no other
-Linux tool can (see above), and also why a wrong command ID or argument
-on the wrong silicon is genuinely capable of misconfiguring the chip.
+This is deliberate and matches the original behavior of `disable_prochot_mode.sh`; it is not an accidental side effect of `DisableOverclocking (cleanup)`. The cleanup command (`0x5B`) is separate. `EnableOverclocking` and `SetPROCHOTStatus` share command ID `0x5A` but use different argument values.
 
-### Installing ryzen_smu
+The profile is intended for a specific Ryzen 5 3600 system where a prior thermal event left the CPU persistently stuck at a very low clock and the owner deliberately wants to apply this SMU state. That experience is not a guarantee that the same procedure is appropriate for every CPU or that it repairs physical degradation. Disabling PROCHOT does not fix a failed cooler, damaged silicon, motherboard fault or other underlying hardware problem.
+
+With PROCHOT disabled, do not rely on that signal to reduce CPU clocks when temperatures become unsafe. Other firmware, motherboard, VRM or emergency shutdown protections may still exist, but their behavior is platform-dependent and they must not be treated as a substitute for PROCHOT. Monitor temperatures continuously and be prepared to stop the load or shut down the system.
+
+## Risks and precautions
+
+The profile has unusually permissive power/current ceilings. The configured PPT value is a ceiling supplied to the SMU; it does not force the CPU to consume 1000 W. Nevertheless, it removes a meaningful package-power constraint if the platform permits the CPU to approach it. TDC and EDC also affect current limits.
+
+Possible risks include:
+
+- Excessive CPU or VRM temperature if the cooler, thermal interface, case airflow or motherboard power delivery is inadequate.
+- Instability, calculation errors, application crashes or unexpected reboots from an unsuitable frequency/VID combination.
+- Accelerated silicon or motherboard VRM degradation when operating outside rated limits.
+- Loss of warranty coverage where damage results from operation outside the manufacturer's specifications.
+
+Before applying the profile:
+
+- Confirm that the CPU cooler is correctly mounted and that fans/pumps operate normally.
+- Check motherboard VRM cooling and PSU capability.
+- Monitor CPU temperature, package power, current and measured voltage throughout testing.
+- Start with conservative settings when tuning an unfamiliar CPU.
+- Do not leave an initial stress test unattended.
+- Treat the built-in 10-second `stress-ng` run as a brief load sample, **not** as a stability test.
+
+## Requirements
+
+- AMD Ryzen 5 3600 (Matisse / Zen 2), unless compatibility has been independently verified for another processor.
+- Linux with a compatible kernel and headers.
+- The [`ryzen_smu`](https://github.com/leogx9r/ryzen_smu) kernel module loaded.
+- Root privileges.
+- `xxd`, `fold`, `tac`, `tr`, `awk` and `grep`.
+- Optional: `stress-ng` for the short load sample.
+
+## Install the `ryzen_smu` module
+
+The following is the upstream project's basic build/install workflow. Check the module repository for current instructions and compatibility notes before installing it:
 
 ```bash
+sudo apt update
 sudo apt install -y git build-essential linux-headers-$(uname -r) dkms
+
 git clone https://github.com/leogx9r/ryzen_smu.git
 cd ryzen_smu
-make -j$(nproc)
+make -j"$(nproc)"
 sudo make install
 sudo modprobe ryzen_smu
 ```
 
-Verify it loaded:
+Verify that the module is loaded and that the expected interface exists:
 
 ```bash
 lsmod | grep ryzen_smu
-ls /sys/kernel/ryzen_smu_drv/
+ls -l /sys/kernel/ryzen_smu_drv/
 ```
 
-`make install` does not make the module load automatically at boot, and
-won't survive a kernel upgrade on its own. To persist it:
+A plain `make install` may need to be repeated after a kernel upgrade. To load the module automatically at boot for the currently installed kernel:
 
 ```bash
-# simplest, current kernel only
 echo ryzen_smu | sudo tee /etc/modules-load.d/ryzen_smu.conf
 sudo depmod -a
 ```
 
-or, if the repo ships a `dkms.conf`, install it through DKMS instead so
-it rebuilds automatically for future kernels.
+If the upstream checkout provides a working `dkms.conf`, DKMS can be used to rebuild the module for later kernels. Follow the upstream DKMS instructions for the checked-out module version; do not assume a version number or DKMS package layout.
 
-## SMU commands this script sends
+## Install and run the profile script
 
-Each line below corresponds directly to a `send_smu_cmd` call in
-`disable_prochot_mode.sh`. Command IDs and the VID/frequency encoding
-are specific to the SMU mailbox on Matisse (Zen 2) desktop parts — do
-not assume these same IDs are safe on other silicon.
-
-| Command (script label) | Cmd ID | Argument | What it does |
-|---|---|---|---|
-| `DisableOverclocking (cleanup)` | `0x5b` | `16777216` (`0x1000000`) | Resets any prior manual OC state before applying a fresh profile |
-| `EnableOverclocking` | `0x5a` | `0` | Switches the SMU into manual overclocking mode |
-| `SetPPTLimit` | `0x53` | `1000000` (mW) | Sets the package power limit — 1000 W here, i.e. effectively removed |
-| `SetTDCLimit` | `0x54` | `114000` (mA) | Sets the sustained current limit to 114 A |
-| `SetEDCLimit` | `0x55` | `168000` (mA) | Sets the peak/transient current limit to 168 A |
-| `SetOverclockCPUVID` | `0x61` | `103` | Fixes core voltage via VID; `1.55 − 103×0.00625 = 0.90625 V` |
-| `SetOverclockFreqAllCores` | `0x5c` | `3600` (MHz) | Locks all cores to a fixed 3600 MHz, disabling per-core boost |
-| `SetPROCHOTStatus Disabled` | `0x5a` | `16777216` (`0x1000000`) | Disables the PROCHOT thermal-throttling signal — see above |
-
-Note that `EnableOverclocking` and `SetPROCHOTStatus` share command ID
-`0x5a` but are distinguished by the argument value sent.
-
-## Installing the autostart service
-
-Because the profile is volatile and must be re-applied every boot, the
-repo includes `disable_prochot_mode.service`, a oneshot systemd unit
-that runs the script automatically once `ryzen_smu` is loaded.
+From the directory containing `apply_ryzen5_3600_profile.sh`:
 
 ```bash
-sudo install -m 755 disable_prochot_mode.sh /usr/local/sbin/disable_prochot_mode.sh
-sudo install -m 644 disable_prochot_mode.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now disable_prochot_mode.service
+chmod +x apply_ryzen5_3600_profile.sh
 ```
 
-Check it:
+The default profile applies the configured values and sends the PROCHOT-disable command:
 
 ```bash
-systemctl status disable_prochot_mode.service
-journalctl -u disable_prochot_mode.service -b
+sudo ./apply_ryzen5_3600_profile.sh
 ```
 
-A healthy status after reboot looks like this (the unit exits once the
-profile is applied; `RemainAfterExit` is what keeps it shown as active):
-
-```
-● disable_prochot_mode.service - Apply AMD Ryzen Creator Mode OC profile (ryzen_smu)
-   Loaded: loaded (/etc/systemd/system/disable_prochot_mode.service; enabled; vendor preset: enabled)
-   Active: active (exited) since ...; 18 minutes ago
-   Main PID: 944 (code=exited, status=0/SUCCESS)
-   ...
---- Load test (10s stress-ng, if available) ---
-Skipped (--no-test).
-===========================================
-Profile applied. Settings are volatile –
-reapply after every boot.
-
-```
-
-`active (exited)` + `status=0/SUCCESS` confirms the script ran
-successfully once at boot, which is the expected state for this oneshot
-unit.
-
-The service file you have (disable_prochot_mode.service) already calls the script with --no-test. It will apply the default 3600 MHz / VID 103 at every boot. If you later decide you want a different fixed profile (e.g., 3800 MHz / VID 54), just edit the service file:
+To skip the optional 10-second test:
 
 ```bash
-systemctl edit --full disable_prochot_mode.service
+sudo ./apply_ryzen5_3600_profile.sh --no-test
 ```
 
-```text
-ExecStart=/usr/local/sbin/disable_prochot_mode.sh --freq 3800 --vid 87 --no-test
-```
+To inspect the available options:
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl restart disable_prochot_mode.service
+./apply_ryzen5_3600_profile.sh --help
 ```
 
-Given everything above, think carefully before enabling this service on
-a machine you don't actively monitor: it means the PROCHOT-disabled,
-power-unlimited profile gets applied unattended on every single boot,
-with no one watching to catch a cooling problem.
+To print the VID reference table without applying settings:
 
-## Minimum precautions if you still want to use this profile
+```bash
+./apply_ryzen5_3600_profile.sh --list-vid
+```
 
-- Verify your cooler is properly mounted with fresh thermal paste before
-  enabling this profile, not after.
-- Monitor temperatures continuously while under load (`sensors`, `lm-sensors`,
-  or `k10temp` readings) — at least until you've validated stability with a
-  longer stress test than this script's default 10-second sample.
-- Never leave the system unattended under sustained heavy load the first
-  several times you run this profile.
-- Set a manual software-based temperature cutoff/alarm if your monitoring
-  tooling supports one, since hardware-level PROCHOT throttling is no
-  longer available as a backstop.
-- Re-enable PROCHOT (`DisableOverclocking`, as this script's cleanup step
-  already does on the *next* run) if you're not actively using the high
-  all-core profile.
-- Don't run this automatically at every boot (e.g. via the included
-  systemd service) on a machine you don't actively monitor.
+### Command-line options
+
+| Option | Description | Default |
+|---|---|---:|
+| `--freq MHZ` | Requested all-core frequency; accepted range is 1–4200 MHz | `3600` |
+| `--vid VID` | Requested CPU VID index; accepted range is 40–255 | `103` |
+| `--ppt W` | PPT ceiling in watts; accepted range is 1–1000 W | `1000` |
+| `--tdc A` | TDC limit in amps; accepted range is 1–500 A | `114` |
+| `--edc A` | EDC limit in amps; accepted range is 1–500 A | `168` |
+| `--no-test` | Skip the optional `stress-ng` sample | Off |
+| `--force-model` | Bypass the Ryzen 5 3600 model-string check; use only after independently verifying compatibility | Off |
+| `--list-vid` | Print the VID reference table and exit | — |
+| `--help` | Show help and exit | — |
+
+Example with a different frequency and VID:
+
+```bash
+sudo ./apply_ryzen5_3600_profile.sh --freq 3800 --vid 87
+```
+
+The script prints a warning before applying the profile because PROCHOT is disabled and the PPT ceiling is unusually permissive. The warning does not validate the motherboard, PSU or cooling system.
+
+## SMU commands used by the script
+
+The command IDs below are the Matisse/Vermeer entries documented by the `ryzen_smu` project. This script sends every command listed below, including the PROCHOT-disable command.
+
+| Function | Command ID | Argument sent by default | Purpose |
+|---|---:|---:|---|
+| `DisableOverclocking` (cleanup) | `0x5B` | `16777216` (`0x01000000`) | Clears the previous manual-overclock state before applying the profile |
+| `EnableOverclocking` | `0x5A` | `0` | Enables manual overclocking mode |
+| `SetPPTLimit` | `0x53` | `1000000` mW | Sets the PPT ceiling to 1000 W |
+| `SetTDCLimit` | `0x54` | `114000` mA | Sets the TDC limit to 114 A |
+| `SetEDCLimit` | `0x55` | `168000` mA | Sets the EDC limit to 168 A |
+| `SetOverclockCPUVID` | `0x61` | `103` | Sends the requested VID index |
+| `SetOverclockFreqAllCores` | `0x5C` | `3600` MHz | Requests the fixed all-core frequency |
+| `SetPROCHOTStatus` — Disabled | `0x5A` | `16777216` (`0x01000000`) | Disables the PROCHOT thermal-throttling signal; this command is sent by the script |
+
+`EnableOverclocking` and `SetPROCHOTStatus` share command ID `0x5A` but use different argument values, as documented by `ryzen_smu`. Do not reuse these command IDs or arguments on a different CPU family without verifying the applicable SMU documentation.
+
+The script writes the six-argument SMU buffer in little-endian byte order, issues the command through `rsmu_cmd`, and checks the returned status. A failed command causes the script to stop.
+
+## Autostart at boot
+
+**Automatic application of this profile at every boot is not recommended by default.** The 1000 W PPT ceiling is deliberately permissive, and a boot-time service can apply tuning before a user has checked current temperatures, cooling or other GPU/CPU workloads.
+
+The previous `disable_prochot_mode.service` unit is for the older script and should not be installed unchanged. It may refer to the old filename; update its `ExecStart` to the new script path before enabling it.
+
+If you decide to create a systemd unit, review its `ExecStart` carefully, use the new script path, and ensure the service starts after the module is loaded. The service will also disable PROCHOT on every boot. Do not enable unattended boot-time application unless you deliberately want that behavior and have validated the profile manually.
+
+## Troubleshooting
+
+### `/sys/kernel/ryzen_smu_drv/` does not exist
+
+The module is not loaded, did not build for the running kernel, or does not support the detected platform. Check:
+
+```bash
+uname -r
+lsmod | grep ryzen_smu
+dmesg | tail -n 80
+```
+
+### The script reports a CPU model mismatch
+
+By default, the script only proceeds when `/proc/cpuinfo` contains `Ryzen 5 3600`. Do not use `--force-model` merely to bypass this check; verify that the SMU command interface and command semantics apply to the exact processor first.
+
+### An SMU command returns a failure status
+
+The script stops when the response is not `01000000`. Do not repeatedly retry unknown command/argument combinations. Record the CPU model, kernel version, module version and full output, then compare the command with the upstream Matisse documentation.
+
+### The system is unstable after applying the profile
+
+Reboot to clear volatile settings, or use a known-good firmware/BIOS procedure to restore normal CPU settings. If the machine cannot boot reliably, reset BIOS/UEFI settings according to the motherboard manufacturer's instructions. Do not increase voltage or frequency blindly to compensate. Remember that this profile disables PROCHOT; stop the workload immediately if temperatures rise unexpectedly.
+
+## References
+
+- [`ryzen_smu` source repository](https://github.com/leogx9r/ryzen_smu)
+- [`ryzen_smu` RSMU command reference](https://github.com/leogx9r/ryzen_smu/blob/master/docs/rsmu_commands.md)
+- [AMD Ryzen 5 3600 product page](https://www.amd.com/en/products/processors/desktops/ryzen/3000-series/amd-ryzen-5-3600.html)
 
 ## Disclaimer
 
-This script and profile are provided as-is, for users who understand and
-accept the risks above. Neither the script's author nor this
-repository are responsible for hardware damage, data loss, or warranty
-voidance resulting from its use. If you are not confident in your
-cooling solution or unsure what these settings do, do not disable
-PROCHOT.
+This script is provided as-is for users who understand Linux kernel modules, AMD SMU controls and the risks of manual CPU tuning. It is not an official AMD utility or an AMD-approved profile. No guarantee is made about stability, measured voltage, temperature, performance or hardware lifespan. You are responsible for verifying compatibility and monitoring the system.
